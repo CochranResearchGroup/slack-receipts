@@ -5,7 +5,7 @@ Slack workspace mirror CLI for backfills, webhook ingest, and processing.
 
 ```
 usage: slack-mirror [-h] [--version] [--config CONFIG]
-                    {mirror,workspaces,channels,messages,search,docs,completion,api,mcp,release,tenants,user-env,version}
+                    {mirror,workspaces,channels,messages,search,docs,completion,api,mcp,release,install-wizard,tenants,user-env,version}
                     ...
 ```
 
@@ -30,6 +30,7 @@ slack-mirror --config config.yaml workspaces list --json
 - `channels`
 - `completion`
 - `docs`
+- `install-wizard`
 - `mcp`
 - `messages`
 - `mirror`
@@ -158,6 +159,142 @@ slack-mirror --config config.yaml docs generate --format man --output docs/slack
 
 
 
+## `slack-mirror install-wizard`
+**Usage**
+
+```
+usage: slack-mirror install-wizard [-h]
+                                   {status,start,resume,doctor,run-stage} ...
+```
+
+**Arguments**
+
+
+**Subcommands**
+
+- `doctor`
+- `resume`
+- `run-stage`
+- `start`
+- `status`
+
+### `slack-mirror install-wizard doctor`
+**Usage**
+
+```
+usage: slack-mirror install-wizard doctor [-h] [--workspace WORKSPACE]
+                                          [--domain DOMAIN]
+                                          [--display-name DISPLAY_NAME]
+                                          [--skip-live-units]
+                                          [--skip-browser-user] [--json]
+```
+
+**Options**
+
+- `--workspace` — local tenant/workspace name; default: `default`
+- `--domain` — Slack workspace subdomain or https://...slack.com URL
+- `--display-name` — human-facing workspace name
+- `--skip-live-units` — defer live systemd unit activation
+- `--skip-browser-user` — defer browser user bootstrap
+- `--json` — json output
+
+
+### `slack-mirror install-wizard resume`
+**Usage**
+
+```
+usage: slack-mirror install-wizard resume [-h] [--workspace WORKSPACE]
+                                          [--domain DOMAIN]
+                                          [--display-name DISPLAY_NAME]
+                                          [--skip-live-units]
+                                          [--skip-browser-user] [--json]
+```
+
+**Options**
+
+- `--workspace` — local tenant/workspace name; default: `default`
+- `--domain` — Slack workspace subdomain or https://...slack.com URL
+- `--display-name` — human-facing workspace name
+- `--skip-live-units` — defer live systemd unit activation
+- `--skip-browser-user` — defer browser user bootstrap
+- `--json` — json output
+
+
+### `slack-mirror install-wizard run-stage`
+**Usage**
+
+```
+usage: slack-mirror install-wizard run-stage [-h] [--workspace WORKSPACE]
+                                             [--domain DOMAIN]
+                                             [--display-name DISPLAY_NAME]
+                                             [--skip-live-units]
+                                             [--skip-browser-user] [--json]
+                                             [--dry-run] [--extra EXTRA]
+                                             {managed_install,workspace_scaffold,slack_app_manifest,activation,live_units,final_smoke}
+```
+
+**Options**
+
+- `--workspace` — local tenant/workspace name; default: `default`
+- `--domain` — Slack workspace subdomain or https://...slack.com URL
+- `--display-name` — human-facing workspace name
+- `--skip-live-units` — defer live systemd unit activation
+- `--skip-browser-user` — defer browser user bootstrap
+- `--json` — json output
+- `--dry-run` — validate or show commands without writing
+- `--extra` — optional package extra for managed_install; may be repeated; default: `[]`
+
+**Arguments**
+
+- `stage` — stage to run
+
+
+### `slack-mirror install-wizard start`
+**Usage**
+
+```
+usage: slack-mirror install-wizard start [-h] [--workspace WORKSPACE]
+                                         [--domain DOMAIN]
+                                         [--display-name DISPLAY_NAME]
+                                         [--skip-live-units]
+                                         [--skip-browser-user] [--json]
+                                         [--dry-run] [--non-interactive]
+```
+
+**Options**
+
+- `--workspace` — local tenant/workspace name; default: `default`
+- `--domain` — Slack workspace subdomain or https://...slack.com URL
+- `--display-name` — human-facing workspace name
+- `--skip-live-units` — defer live systemd unit activation
+- `--skip-browser-user` — defer browser user bootstrap
+- `--json` — json output
+- `--dry-run` — show the planned sequence without writing
+- `--non-interactive` — do not prompt or run interactive stages
+
+
+### `slack-mirror install-wizard status`
+**Usage**
+
+```
+usage: slack-mirror install-wizard status [-h] [--workspace WORKSPACE]
+                                          [--domain DOMAIN]
+                                          [--display-name DISPLAY_NAME]
+                                          [--skip-live-units]
+                                          [--skip-browser-user] [--json]
+```
+
+**Options**
+
+- `--workspace` — local tenant/workspace name; default: `default`
+- `--domain` — Slack workspace subdomain or https://...slack.com URL
+- `--display-name` — human-facing workspace name
+- `--skip-live-units` — defer live systemd unit activation
+- `--skip-browser-user` — defer browser user bootstrap
+- `--json` — json output
+
+
+
 ## `slack-mirror mcp`
 **Usage**
 
@@ -221,6 +358,10 @@ usage: slack-mirror messages list [-h] --workspace WORKSPACE [--after AFTER]
 
 
 ### `slack-mirror messages orphan-files`
+JSON output includes a `summary` block with aggregate counts for inspected
+orphan files, including files with Slack share refs, thread-backed share refs,
+and direct channel share refs.
+
 **Usage**
 
 ```
@@ -1530,6 +1671,10 @@ usage: slack-mirror user-env [-h]
 - `validate-live`
 
 ### `slack-mirror user-env check-live`
+The managed-runtime status payload includes `cli_wrapper_present` for the
+stable `~/.local/bin/slack-receipts` command and `wrapper_present` for the
+config-pinned `~/.local/bin/slack-receipts-user` wrapper.
+
 **Usage**
 
 ```
@@ -1542,6 +1687,9 @@ usage: slack-mirror user-env check-live [-h] [--json]
 
 
 ### `slack-mirror user-env install`
+Install writes managed launchers for the stable `slack-receipts` command, the
+config-pinned `slack-receipts-user` wrapper, API, inference, and MCP surfaces.
+
 **Usage**
 
 ```
@@ -1628,6 +1776,8 @@ usage: slack-mirror user-env snapshot-report [-h] [--base-url BASE_URL]
 
 
 ### `slack-mirror user-env status`
+JSON output includes `cli_wrapper_present` for `~/.local/bin/slack-receipts`.
+
 **Usage**
 
 ```

@@ -167,6 +167,22 @@ class SlackApiClient:
     def send_message(self, *, channel: str, text: str, **kwargs: Any) -> dict[str, Any]:
         return self._call_with_backoff(self.client.chat_postMessage, channel=channel, text=text, **kwargs).data
 
+    def upload_file(
+        self,
+        *,
+        channel: str,
+        content: bytes,
+        filename: str,
+        initial_comment: str = "",
+    ) -> dict[str, Any]:
+        return self._call_with_backoff(
+            self.client.files_upload_v2,
+            channel=channel,
+            file=content,
+            filename=filename,
+            initial_comment=initial_comment,
+        ).data
+
     def send_thread_reply(self, *, channel: str, thread_ts: str, text: str, **kwargs: Any) -> dict[str, Any]:
         return self._call_with_backoff(
             self.client.chat_postMessage,

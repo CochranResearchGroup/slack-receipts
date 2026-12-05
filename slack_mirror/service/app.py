@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -63,6 +64,10 @@ from slack_mirror.service.frontend_auth import (
     resolve_frontend_auth_session,
 )
 from slack_mirror.service.processor import process_pending_events
+from slack_mirror.service.listener_webhooks import (
+    dispatch_listener_webhooks,
+    validate_loopback_webhook_target,
+)
 from slack_mirror.service.user_env import _build_live_validation_report, _build_status_report, _status_report_payload, default_user_env_paths
 from slack_mirror.service.runtime_report import (
     delete_runtime_report_snapshot,
@@ -71,7 +76,18 @@ from slack_mirror.service.runtime_report import (
     rename_runtime_report_snapshot,
     write_runtime_report_snapshot,
 )
+from slack_mirror.service.runtime_heartbeat import load_socket_mode_state
 from slack_mirror.search.corpus import search_corpus, search_corpus_multi, search_corpus_multi_page, search_corpus_page
+
+
+def _matches_image_content_type(content: bytes, content_type: str) -> bool:
+    if content_type == "image/png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/jpeg":
+        return content.startswith(b"\xff\xd8\xff")
+    if content_type == "image/webp":
+        return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
+    return False
 
 
 @dataclass(frozen=True)
@@ -319,6 +335,20 @@ CHILD_EVENT_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "payload_stability": "stable",
         "payloadStability": "stable",
         "redaction": "error text is exposed; message text is preview-limited",
+        "safe_for_roles": ["owner", "user"],
+        "safeForRoles": ["owner", "user"],
+    },
+    {
+        "event_type": "slack.outbound.file.workspace_observed",
+        "eventType": "slack.outbound.file.workspace_observed",
+        "label": "Outbound file observed",
+        "summary": "A Slack outbound file was observed in its target workspace channel.",
+        "privacy": "user",
+        "subject_kind": "slack-outbound-action",
+        "subjectKind": "slack-outbound-action",
+        "payload_stability": "stable",
+        "payloadStability": "stable",
+        "redaction": "action, channel, file, digest, and message ids are exposed; file and message bodies are not included",
         "safe_for_roles": ["owner", "user"],
         "safeForRoles": ["owner", "user"],
     },
@@ -865,6 +895,7 @@ def _journal_event_title(event_type: str) -> str:
         "slack.outbound.reaction.added": "Slack outbound reaction added",
         "slack.outbound.reaction.removed": "Slack outbound reaction removed",
         "slack.outbound.write.failed": "Slack outbound write failed",
+        "slack.outbound.file.workspace_observed": "Slack outbound file observed",
         "slack.runtime.live_sync.changed": "Slack live sync action processed",
         "slack.sync.initial_sync.requested": "Slack initial sync requested",
         "slack.file.hydrated": "Slack file hydrated",
@@ -905,6 +936,9 @@ def _journal_event_summary(event_type: str, row: dict[str, Any], payload: dict[s
         return f"Outbound reaction :{reaction}: removed" if reaction else "Outbound reaction removed"
     if event_type == "slack.outbound.write.failed":
         return f"Outbound write failed: {_truncate_text(payload.get('error'), 120)}"
+    if event_type == "slack.outbound.file.workspace_observed":
+        file_id = payload.get("fileId") or "Slack file"
+        return f"Outbound {file_id} observed" + (f" in {channel}" if channel else "")
     if event_type == "slack.runtime.live_sync.changed":
         action = payload.get("action") or "live-sync"
         status = payload.get("status") or "processed"
@@ -1192,6 +1226,66 @@ class SlackMirrorAppService:
             services=payload["services"],
             reconcile_workspaces=payload["reconcile_workspaces"],
         )
+
+    def slack_readiness(self, *, workspace: str, socket_stale_seconds: float = 20.0) -> dict[str, Any]:
+        checked_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        credentials: dict[str, Any]
+        try:
+            token = self.workspace_token(workspace, auth_mode="bot", purpose="read")
+            auth = SlackApiClient(token).auth_test()
+            credentials = {
+                "valid": bool(auth.get("ok")),
+                "status": "valid" if auth.get("ok") else "invalid",
+                "team_id": auth.get("team_id"),
+                "user_id": auth.get("user_id"),
+                "checked_at": checked_at,
+                "error": None if auth.get("ok") else str(auth.get("error") or "authentication_failed"),
+            }
+        except SlackApiError as exc:
+            response = getattr(exc, "response", None)
+            credentials = {
+                "valid": False,
+                "status": "invalid",
+                "team_id": None,
+                "user_id": None,
+                "checked_at": checked_at,
+                "error": str(response.get("error") if response is not None else "slack_api_error"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            credentials = {
+                "valid": False,
+                "status": "error",
+                "team_id": None,
+                "user_id": None,
+                "checked_at": checked_at,
+                "error": type(exc).__name__,
+            }
+
+        state = load_socket_mode_state(self.config.path, workspace=workspace) or {}
+        state_ts = state.get("ts")
+        try:
+            age_seconds = max(0.0, time.time() - float(state_ts))
+        except (TypeError, ValueError):
+            age_seconds = None
+        fresh = age_seconds is not None and age_seconds <= float(socket_stale_seconds)
+        connected = bool(state.get("connected")) and fresh
+        socket_mode = {
+            "connected": connected,
+            "fresh": fresh,
+            "status": str(state.get("status") or "missing") if fresh else "stale" if state else "missing",
+            "updated_at": state.get("iso_utc"),
+            "age_seconds": round(age_seconds, 3) if age_seconds is not None else None,
+            "stale_after_seconds": float(socket_stale_seconds),
+            "session_id": state.get("session_id"),
+            "error": state.get("error"),
+        }
+        return {
+            "workspace": workspace,
+            "ready": bool(credentials["valid"] and connected),
+            "api": {"available": True},
+            "credentials": credentials,
+            "socket_mode": socket_mode,
+        }
 
     def list_runtime_reports(self) -> RuntimeReportListResult:
         base_url_choices = [
@@ -2362,6 +2456,15 @@ class SlackMirrorAppService:
         ).fetchall()
         api = SlackApiClient(self.workspace_token(workspace_name, auth_mode=auth_mode, purpose="read")) if refresh_file_info else None
         items: list[dict[str, Any]] = []
+        summary = {
+            "files_with_share_refs": 0,
+            "files_without_share_refs": 0,
+            "files_with_thread_share_refs": 0,
+            "files_with_direct_share_refs": 0,
+            "share_refs": 0,
+            "thread_share_refs": 0,
+            "direct_share_refs": 0,
+        }
         for row_obj in rows:
             row = dict(row_obj)
             raw_json = row.get("raw_json") or "{}"
@@ -2385,6 +2488,19 @@ class SlackMirrorAppService:
                 refs = [ref for ref in refs if ref.get("channel_id") == channel_id]
             if not refs and channel_id:
                 continue
+            thread_refs = [ref for ref in refs if ref.get("thread_ts")]
+            direct_refs = [ref for ref in refs if not ref.get("thread_ts")]
+            if refs:
+                summary["files_with_share_refs"] += 1
+            else:
+                summary["files_without_share_refs"] += 1
+            if thread_refs:
+                summary["files_with_thread_share_refs"] += 1
+            if direct_refs:
+                summary["files_with_direct_share_refs"] += 1
+            summary["share_refs"] += len(refs)
+            summary["thread_share_refs"] += len(thread_refs)
+            summary["direct_share_refs"] += len(direct_refs)
             items.append(
                 {
                     "file_id": str(row["file_id"]),
@@ -2407,6 +2523,7 @@ class SlackMirrorAppService:
             "channel_id": channel_id,
             "refresh_file_info": refresh_file_info,
             "count": len(items),
+            "summary": summary,
             "items": items,
         }
 
@@ -4434,6 +4551,111 @@ class SlackMirrorAppService:
         if len(rows) > 1:
             raise ValueError(f"User reference '{user_ref}' is ambiguous in workspace")
         return str(rows[0]["user_id"])
+
+    def resolve_recipient_readiness(
+        self,
+        conn,
+        *,
+        workspace: str,
+        recipient_ref: str,
+        auth_mode: str = "bot",
+    ) -> dict[str, Any]:
+        """Resolve one mirrored human recipient without contacting Slack."""
+        requested_ref = (recipient_ref or "").strip()
+        if not requested_ref:
+            raise ValueError("recipient_ref is required")
+
+        mode = (auth_mode or "bot").strip().lower()
+        if mode not in {"bot", "user"}:
+            raise ValueError(f"Unsupported auth mode: {auth_mode}")
+
+        self.workspace_config_by_name(workspace)
+        workspace_row = get_workspace_by_name(conn, workspace)
+        normalized_ref = requested_ref
+        mention_match = re.fullmatch(r"<@([A-Z0-9]+)>", normalized_ref)
+        if mention_match:
+            normalized_ref = mention_match.group(1)
+        elif normalized_ref.startswith("@"):
+            normalized_ref = normalized_ref[1:]
+        if not normalized_ref:
+            raise ValueError("recipient_ref is required")
+
+        if workspace_row is None:
+            rows = []
+        elif re.fullmatch(r"U[A-Z0-9]+", normalized_ref):
+            workspace_id = int(workspace_row["id"])
+            rows = conn.execute(
+                """
+                SELECT user_id, updated_at
+                FROM users
+                WHERE workspace_id = ?
+                  AND user_id = ?
+                  AND coalesce(is_bot, 0) = 0
+                ORDER BY user_id
+                """,
+                (workspace_id, normalized_ref),
+            ).fetchall()
+        else:
+            workspace_id = int(workspace_row["id"])
+            rows = conn.execute(
+                """
+                SELECT DISTINCT user_id, updated_at
+                FROM users
+                WHERE workspace_id = ?
+                  AND coalesce(is_bot, 0) = 0
+                  AND (
+                    lower(coalesce(username, '')) = lower(?)
+                    OR lower(coalesce(display_name, '')) = lower(?)
+                    OR lower(coalesce(real_name, '')) = lower(?)
+                  )
+                ORDER BY user_id
+                """,
+                (workspace_id, normalized_ref, normalized_ref, normalized_ref),
+            ).fetchall()
+
+        candidate_count = len(rows)
+        if candidate_count == 0:
+            status = "not_found"
+            reason_codes = ["recipient_not_found"]
+        elif candidate_count > 1:
+            status = "ambiguous"
+            reason_codes = ["recipient_ambiguous"]
+        else:
+            status = "resolved_unique"
+            reason_codes = []
+
+        try:
+            self.workspace_token(workspace, auth_mode=mode, purpose="write")
+            write_token_configured = True
+        except ValueError as exc:
+            if "has no token configured" not in str(exc):
+                raise
+            write_token_configured = False
+            reason_codes.append("write_token_unavailable")
+
+        unique_row = rows[0] if candidate_count == 1 else None
+        payload: dict[str, Any] = {
+            "workspace": workspace,
+            "recipient_ref": requested_ref,
+            "normalized_ref": normalized_ref,
+            "auth_mode": mode,
+            "recipient_kind": "user",
+            "status": status,
+            "resolved": candidate_count == 1,
+            "unique": candidate_count == 1,
+            "candidate_count": candidate_count,
+            "user_id": str(unique_row["user_id"]) if unique_row else None,
+            "mirrored_user_updated_at": str(unique_row["updated_at"]) if unique_row else None,
+            "write_token_configured": write_token_configured,
+            "ready": candidate_count == 1 and write_token_configured,
+            "reason_codes": reason_codes,
+            "provider_reads": False,
+            "provider_writes": False,
+            "send_authorized": False,
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        payload["resolution_sha256"] = hashlib.sha256(canonical).hexdigest()
+        return payload
 
     def resolve_outbound_channel(self, conn, *, workspace_id: int, channel_ref: str, client: SlackApiClient) -> str:
         ref = (channel_ref or "").strip()
@@ -6664,6 +6886,7 @@ class SlackMirrorAppService:
         payload_json = json.dumps(payload, sort_keys=True)
         channel_id = str((payload.get("event") or {}).get("channel") or payload.get("channel") or "")
         inserted = 0
+        delivery_ids: list[int] = []
         with conn:
             for row in rows:
                 if int(row["enabled"] or 0) != 1:
@@ -6674,7 +6897,7 @@ class SlackMirrorAppService:
                     continue
                 if channel_ids and channel_id and channel_id not in channel_ids:
                     continue
-                conn.execute(
+                cursor = conn.execute(
                     """
                     INSERT INTO listener_deliveries(
                       workspace_id, listener_id, event_type, source_kind, source_ref, payload_json, status
@@ -6690,8 +6913,28 @@ class SlackMirrorAppService:
                         payload_json,
                     ),
                 )
-                inserted += 1
+                if cursor.rowcount == 1:
+                    delivery_ids.append(int(cursor.lastrowid))
+                    inserted += 1
+        dispatch_listener_webhooks(
+            conn,
+            workspace_id=workspace_id,
+            delivery_ids=delivery_ids,
+        )
         return inserted
+
+    def dispatch_pending_listener_webhooks(
+        self,
+        conn,
+        *,
+        workspace: str,
+        limit: int = 25,
+    ) -> dict[str, int]:
+        return dispatch_listener_webhooks(
+            conn,
+            workspace_id=self.workspace_id(conn, workspace),
+            limit=limit,
+        )
 
     def list_listeners(self, conn, *, workspace: str) -> list[dict[str, Any]]:
         workspace_id = self.workspace_id(conn, workspace)
@@ -6713,9 +6956,27 @@ class SlackMirrorAppService:
         if not name:
             raise ValueError("listener spec requires name")
         event_types = spec.get("event_types") or []
-        channel_ids = spec.get("channel_ids") or []
+        channel_ids = [str(value).strip() for value in (spec.get("channel_ids") or []) if str(value).strip()]
+        channel_refs = [str(value).strip() for value in (spec.get("channel_refs") or []) if str(value).strip()]
+        if channel_refs:
+            auth_mode = str(spec.get("auth_mode") or "bot")
+            client = SlackApiClient(self.workspace_token(workspace, auth_mode=auth_mode, purpose="write"))
+            channel_ids.extend(
+                self.resolve_outbound_channel(
+                    conn,
+                    workspace_id=workspace_id,
+                    channel_ref=channel_ref,
+                    client=client,
+                )
+                for channel_ref in channel_refs
+            )
+        channel_ids = list(dict.fromkeys(channel_ids))
         target = spec.get("target")
         delivery_mode = str(spec.get("delivery_mode") or "queue")
+        if delivery_mode not in {"queue", "webhook"}:
+            raise ValueError("listener delivery_mode must be queue or webhook")
+        if delivery_mode == "webhook":
+            target = validate_loopback_webhook_target(str(target or ""))
         enabled = 1 if spec.get("enabled", True) else 0
         with conn:
             conn.execute(
@@ -6847,7 +7108,9 @@ class SlackMirrorAppService:
             existing = conn.execute(
                 """
                 SELECT id, workspace_id, kind, channel_id, thread_ts, text, options_json, idempotency_key,
-                       status, response_json, error, created_at, updated_at
+                       status, response_json, error, created_at, updated_at, provider_file_id,
+                       provider_permalink, provider_accepted_at, workspace_observed_at,
+                       observed_event_id, observed_message_ts
                 FROM outbound_actions
                 WHERE workspace_id = ? AND kind = ? AND idempotency_key = ?
                 """,
@@ -6877,7 +7140,9 @@ class SlackMirrorAppService:
         row = conn.execute(
             """
             SELECT id, workspace_id, kind, channel_id, thread_ts, text, options_json, idempotency_key,
-                   status, response_json, error, created_at, updated_at
+                   status, response_json, error, created_at, updated_at, provider_file_id,
+                   provider_permalink, provider_accepted_at, workspace_observed_at,
+                   observed_event_id, observed_message_ts
             FROM outbound_actions
             WHERE workspace_id = ?
               AND kind = ?
@@ -6902,6 +7167,30 @@ class SlackMirrorAppService:
         normalized["retryable"] = normalized.get("status") in {"pending", "failed"}
         return normalized
 
+    def _normalize_file_action(
+        self,
+        action: dict[str, Any],
+        *,
+        workspace: str,
+        idempotent_replay: bool,
+    ) -> dict[str, Any]:
+        normalized = self._normalize_outbound_action(action, idempotent_replay=idempotent_replay)
+        options = normalized.get("options") or {}
+        normalized["receipt"] = {
+            "action_id": int(normalized["id"]),
+            "workspace": workspace,
+            "channel_id": str(normalized.get("channel_id") or ""),
+            "file_id": normalized.get("provider_file_id"),
+            "content_sha256": options.get("content_sha256"),
+            "provider_accepted_at": normalized.get("provider_accepted_at"),
+            "permalink": normalized.get("provider_permalink"),
+            "workspace_observed": bool(normalized.get("workspace_observed_at")),
+            "workspace_observed_at": normalized.get("workspace_observed_at"),
+            "observed_event_id": normalized.get("observed_event_id"),
+            "message_ts": normalized.get("observed_message_ts"),
+        }
+        return normalized
+
     def _existing_outbound_action(
         self,
         conn,
@@ -6915,7 +7204,9 @@ class SlackMirrorAppService:
         row = conn.execute(
             """
             SELECT id, workspace_id, kind, channel_id, thread_ts, text, options_json, idempotency_key,
-                   status, response_json, error, created_at, updated_at
+                   status, response_json, error, created_at, updated_at, provider_file_id,
+                   provider_permalink, provider_accepted_at, workspace_observed_at,
+                   observed_event_id, observed_message_ts
             FROM outbound_actions
             WHERE workspace_id = ? AND kind = ? AND idempotency_key = ?
             """,
@@ -6932,15 +7223,33 @@ class SlackMirrorAppService:
         status: str,
         response: dict[str, Any] | None = None,
         error: str | None = None,
+        provider_file_id: str | None = None,
+        provider_permalink: str | None = None,
     ) -> None:
         with conn:
             conn.execute(
                 """
                 UPDATE outbound_actions
-                SET status = ?, response_json = ?, error = ?, updated_at = CURRENT_TIMESTAMP
+                SET status = ?, response_json = ?, error = ?,
+                    provider_file_id = COALESCE(?, provider_file_id),
+                    provider_permalink = COALESCE(?, provider_permalink),
+                    provider_accepted_at = CASE
+                      WHEN ? IS NOT NULL THEN COALESCE(provider_accepted_at, CURRENT_TIMESTAMP)
+                      ELSE provider_accepted_at
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
                 WHERE workspace_id = ? AND id = ?
                 """,
-                (status, json.dumps(response, sort_keys=True) if response is not None else None, error, workspace_id, action_id),
+                (
+                    status,
+                    json.dumps(response, sort_keys=True) if response is not None else None,
+                    error,
+                    provider_file_id,
+                    provider_permalink,
+                    provider_file_id,
+                    workspace_id,
+                    action_id,
+                ),
             )
 
     def _append_outbound_child_event(
@@ -7232,6 +7541,9 @@ class SlackMirrorAppService:
     ) -> dict[str, Any]:
         options = dict(options or {})
         auth_mode = str(options.pop("auth_mode", "bot"))
+        recipient_resolution_sha256 = str(
+            options.pop("recipient_resolution_sha256", "") or ""
+        ).strip()
         workspace_id = self.workspace_id(conn, workspace)
         existing = self._existing_outbound_action(
             conn,
@@ -7241,9 +7553,32 @@ class SlackMirrorAppService:
         )
         if existing:
             return self._normalize_outbound_action(existing, idempotent_replay=True)
+        resolved_user_id = None
+        if recipient_resolution_sha256:
+            recipient = self.resolve_recipient_readiness(
+                conn,
+                workspace=workspace,
+                recipient_ref=channel_ref,
+                auth_mode=auth_mode,
+            )
+            if recipient.get("ready") is not True:
+                raise ValueError("Recipient readiness is no longer ready")
+            if recipient.get("resolution_sha256") != recipient_resolution_sha256:
+                raise ValueError("Recipient readiness digest does not match")
+            resolved_user_id = str(recipient["user_id"])
         token = self.workspace_token(workspace, auth_mode=auth_mode, purpose="write")
         client = SlackApiClient(token)
-        channel_id = self.resolve_outbound_channel(conn, workspace_id=workspace_id, channel_ref=channel_ref, client=client)
+        channel_id = self.resolve_outbound_channel(
+            conn,
+            workspace_id=workspace_id,
+            channel_ref=resolved_user_id or channel_ref,
+            client=client,
+        )
+        recorded_options = dict(options)
+        if recipient_resolution_sha256:
+            recorded_options["recipient_resolution_sha256"] = (
+                recipient_resolution_sha256
+            )
         action = self._record_outbound_action(
             conn,
             workspace_id=workspace_id,
@@ -7251,7 +7586,7 @@ class SlackMirrorAppService:
             channel_id=channel_id,
             text=text,
             thread_ts=None,
-            options=options,
+            options=recorded_options,
         )
         if action.get("status") != "pending":
             return self._normalize_outbound_action(action, idempotent_replay=True)
@@ -7302,6 +7637,136 @@ class SlackMirrorAppService:
                 error=str(exc),
             )
             raise
+
+    def send_file(
+        self,
+        conn,
+        *,
+        workspace: str,
+        channel_ref: str,
+        content_base64: str,
+        content_type: str,
+        file_name: str,
+        initial_comment: str = "",
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        options = dict(options or {})
+        auth_mode = str(options.pop("auth_mode", "bot"))
+        if content_type not in {"image/png", "image/jpeg", "image/webp"}:
+            raise ValueError("content_type must be image/png, image/jpeg, or image/webp")
+        if not file_name or Path(file_name).name != file_name or len(file_name) > 160:
+            raise ValueError("file_name must be a bounded basename")
+        try:
+            content = base64.b64decode(content_base64, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("content_base64 must be valid base64") from exc
+        if not content or len(content) > 8 * 1024 * 1024:
+            raise ValueError("decoded file must contain between 1 byte and 8 MiB")
+        if not _matches_image_content_type(content, content_type):
+            raise ValueError("decoded file does not match content_type")
+
+        workspace_id = self.workspace_id(conn, workspace)
+        existing = self._existing_outbound_action(
+            conn,
+            workspace_id=workspace_id,
+            kind="file",
+            idempotency_key=options.get("idempotency_key"),
+        )
+        if existing:
+            return self._normalize_file_action(existing, workspace=workspace, idempotent_replay=True)
+        token = self.workspace_token(workspace, auth_mode=auth_mode, purpose="write")
+        client = SlackApiClient(token)
+        channel_id = self.resolve_outbound_channel(
+            conn,
+            workspace_id=workspace_id,
+            channel_ref=channel_ref,
+            client=client,
+        )
+        recorded_options = {
+            **options,
+            "content_sha256": hashlib.sha256(content).hexdigest(),
+            "content_type": content_type,
+            "file_name": file_name,
+        }
+        action = self._record_outbound_action(
+            conn,
+            workspace_id=workspace_id,
+            kind="file",
+            channel_id=channel_id,
+            text=initial_comment,
+            thread_ts=None,
+            options=recorded_options,
+        )
+        if action.get("status") != "pending":
+            return self._normalize_file_action(action, workspace=workspace, idempotent_replay=True)
+        try:
+            response = client.upload_file(
+                channel=channel_id,
+                content=content,
+                filename=file_name,
+                initial_comment=initial_comment,
+            )
+            response_files = list(response.get("files") or [])
+            response_file = response_files[0] if response_files else response.get("file") or {}
+            provider_file_id = str(response_file.get("id") or "").strip() or None
+            provider_permalink = str(response_file.get("permalink") or "").strip() or None
+            if provider_file_id is None:
+                raise ValueError("Slack file upload response is missing a file id")
+            self._finish_outbound_action(
+                conn,
+                action_id=int(action["id"]),
+                workspace_id=workspace_id,
+                status="sent",
+                response=response,
+                provider_file_id=provider_file_id,
+                provider_permalink=provider_permalink,
+            )
+            action = self._existing_outbound_action(
+                conn,
+                workspace_id=workspace_id,
+                kind="file",
+                idempotency_key=options.get("idempotency_key"),
+            ) or action
+            return self._normalize_file_action(action, workspace=workspace, idempotent_replay=False)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_outbound_action(
+                conn,
+                action_id=int(action["id"]),
+                workspace_id=workspace_id,
+                status="failed",
+                error=str(exc),
+            )
+            raise
+
+    def get_outbound_action_receipt(
+        self,
+        conn,
+        *,
+        workspace: str,
+        action_id: int,
+    ) -> dict[str, Any] | None:
+        workspace_id = self.workspace_id(conn, workspace)
+        row = conn.execute(
+            """
+            SELECT id, workspace_id, kind, channel_id, thread_ts, text, options_json, idempotency_key,
+                   status, response_json, error, created_at, updated_at, provider_file_id,
+                   provider_permalink, provider_accepted_at, workspace_observed_at,
+                   observed_event_id, observed_message_ts
+            FROM outbound_actions
+            WHERE workspace_id = ? AND id = ? AND kind = 'file'
+            """,
+            (workspace_id, int(action_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        normalized = self._normalize_file_action(dict(row), workspace=workspace, idempotent_replay=False)
+        return {
+            "action_id": int(normalized["id"]),
+            "status": normalized.get("status"),
+            "retryable": normalized.get("retryable"),
+            "idempotency_key": normalized.get("idempotency_key"),
+            "receipt": normalized["receipt"],
+        }
 
     def send_thread_reply(
         self,

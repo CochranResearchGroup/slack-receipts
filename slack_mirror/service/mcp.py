@@ -165,6 +165,20 @@ class SlackMirrorMcpServer:
                 },
             ),
             _tool(
+                "recipients.resolve",
+                "Resolve one mirrored human recipient and write-token readiness without contacting Slack or sending",
+                {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "recipient_ref": {"type": "string"},
+                        "auth_mode": {"type": "string", "enum": ["bot", "user"], "default": "bot"},
+                    },
+                    "required": ["workspace", "recipient_ref"],
+                    "additionalProperties": False,
+                },
+            ),
+            _tool(
                 "search.conversation",
                 "Search inside discovered or selected Slack conversations and return ready-to-expand action targets",
                 {
@@ -574,6 +588,17 @@ class SlackMirrorMcpServer:
                         name_query=str(args["name_query"]) if args.get("name_query") is not None else None,
                         member_query=str(args["member_query"]) if args.get("member_query") is not None else None,
                         limit=int(args.get("limit", 50)),
+                    )
+                }
+            )
+        if name == "recipients.resolve":
+            return self._mcp_result(
+                {
+                    "recipient": self.service.resolve_recipient_readiness(
+                        conn,
+                        workspace=str(args["workspace"]),
+                        recipient_ref=str(args["recipient_ref"]),
+                        auth_mode=str(args.get("auth_mode", "bot")),
                     )
                 }
             )

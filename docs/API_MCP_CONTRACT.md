@@ -23,6 +23,8 @@ Current shared contract coverage:
 - listener registration
 - listener delivery listing
 - listener delivery acknowledgement
+- outbound file delivery receipts
+- Slack credential and Socket Mode readiness
 - shared error envelope
 
 The local HTTP API and MCP server are both thin wrappers over `slack_mirror.service.app`. When these contracts change, they should change together.
@@ -78,7 +80,7 @@ The managed runtime status probes are safe for agent-client environments that do
 Supported release-baseline MCP tool groups:
 
 - runtime and install health: `health`, `runtime.status`, `runtime.live_validation`, `runtime.report.latest`, `workspaces.list`, `workspace.status`
-- conversation discovery and scoped review: `conversations.list`, `search.conversation`
+- conversation and recipient discovery: `conversations.list`, `recipients.resolve`, `search.conversation`
 - direct thread retrieval: `permalink.resolve`, `thread.get`, `thread.from_permalink`
 - search and retrieval diagnostics: `search.corpus`, `search.context_pack`, `search.readiness`, `search.health`, `search.profiles`, `search.semantic_readiness`
 - outbound actions: `messages.send`, `threads.reply`, `reactions.add`, `reactions.remove`
@@ -92,6 +94,10 @@ Recommended operator preflight from MCP clients:
 - call `runtime.live_validation` when the client needs stricter workspace, token, queue, DB, and live-unit health
 - call `workspace.status` before workspace-scoped search or outbound actions
 - call `conversations.list` when the client needs to discover MPDM, IM, private-channel, or public-channel candidates before searching or exporting context
+- call `recipients.resolve` before a policy-authorized DM send when the configured
+  recipient is a human reference such as `@example-user`; require `ready=true`, bind the
+  returned `resolution_sha256`, and treat the result as readiness rather than
+  authority to send
 - call `thread.from_permalink` when the user provides a Slack archive permalink; include `include_derived_text` / `include_ocr` when file or screenshot evidence may matter; do not start with semantic search, browser Slack, or direct Slack Web API when the URL already carries workspace/channel/thread identity
 - call `search.conversation` when the client wants discovery, scoped search, and ready-to-expand context/export payloads in one read-only workflow
 - call `search.readiness` or `search.semantic_readiness` before assuming semantic coverage is complete
@@ -141,6 +147,39 @@ mirror has channel membership. Use `conversations.list` to find candidate
 conversations, `search.corpus` to select result candidates, and
 `search.context_pack` or `search.context_export` to inspect or persist bounded
 adjacent context.
+
+`recipients.resolve` is a read-only, mirror-backed human-recipient preflight.
+It is also available as authenticated API GET:
+
+- `GET /v1/workspaces/{workspace}/recipients/resolve?recipient_ref={ref}&auth_mode=bot|user`
+
+Accepted references are `@name`, `<@U...>`, and direct mirrored `U...` IDs.
+Name matching is exact and case-insensitive across mirrored username, display
+name, and real name. Bot rows are excluded. The resolver never calls Slack,
+opens a DM, creates an outbound-action row, or sends a message.
+
+The response reports:
+
+- `status`: `resolved_unique`, `not_found`, or `ambiguous`
+- `candidate_count`, `user_id`, and `mirrored_user_updated_at`
+- `write_token_configured` and aggregate `ready`
+- stable `reason_codes`
+- `provider_reads=false`, `provider_writes=false`, and
+  `send_authorized=false`
+- `resolution_sha256`, a canonical digest over the projection before the
+  digest field is added
+
+Direct user IDs fail closed unless the same human row exists in the local
+mirror. A unique result with a configured write token is still not permission
+to send; the downstream tenant policy owns authorization, message content,
+idempotency, budget, and retry controls.
+
+When the authorized next action is a DM, pass the same human `channel_ref` and
+the returned digest as `options.recipient_resolution_sha256` to
+`messages.send`. Slack Receipts re-runs the mirror-only readiness projection
+inside the send path and refuses the write if readiness or the digest changed.
+The digest is retained in outbound action options for audit but is not sent to
+Slack.
 
 `search.conversation` is a read-only workflow helper over the existing
 conversation discovery, corpus search, and selected-result context/export
@@ -510,6 +549,15 @@ Important fields for `/v1/service-profile`:
   - `loginUrl`
   - `logoutUrl`
   - `unauthenticatedCode`
+  - `machineCredentials`
+    - `supported`
+    - `enabled`
+    - `scheme: bearer`
+    - `clientIdHeader: X-Slack-Receipts-Client-ID`
+    - `authorizationHeader: Authorization`
+    - `operations: [messages.send, threads.reply]`
+    - `workspaceScoped: true`
+    - `secretSource: environment-reference-only`
 - `providers`
 - `capabilities`
   - `health`
@@ -1366,6 +1414,7 @@ API:
 - `POST /v1/workspaces/{workspace}/messages`
 - `POST /v1/workspaces/{workspace}/threads/{thread_ref}/replies`
 - `POST /v1/workspaces/{workspace}/reactions`
+- `POST /v1/workspaces/{workspace}/files`
 
 MCP:
 
@@ -1402,9 +1451,96 @@ Successful outbound actions return the normalized shared action shape. Important
   - `true` for `pending` and `failed`
   - `false` for `sent`
 
+The file route is a bounded child-session API used by the parent Receipts
+health notifier. It accepts `channel_ref`, `content_base64`, `content_type`,
+`file_name`, optional `initial_comment`, and an `idempotency_key` in the options
+projection. Only PNG, JPEG, and WebP are accepted; decoded content is limited
+to 8 MiB, must match its declared image signature, and the JSON request is
+capped at 12 MiB. The route requires the same
+frontend session and same-origin protection as other cookie-authorized writes.
+Slack Receipts stores the content SHA-256, MIME type, and filename in the
+outbound action but never persists the base64 payload. It is intentionally not
+included in the scoped machine-credential operations.
+
+File actions also include a bounded `receipt`:
+
+- `action_id`, `workspace`, `channel_id`, `file_id`, and `content_sha256`
+- `provider_accepted_at` and optional `permalink`
+- `workspace_observed`, `workspace_observed_at`, `observed_event_id`, and
+  `message_ts`
+
+`file_id` is normalized from the current `files_upload_v2` `files[]` response
+while retaining compatibility with the SDK's singular `file` projection.
+Repeated sends with the same idempotency key return the same receipt without a
+second upload. A matching regular Slack message event is correlated by exact
+workspace, channel, and `files[].id`; the first observation is retained and a
+`slack.outbound.file.workspace_observed` child event is appended without file
+or message bodies.
+
+Callers that need confirmation without the stored provider payload use:
+
+- `GET /v1/workspaces/{workspace}/outbound-actions/{action_id}`
+
+That route returns only action status, retryability, idempotency key, and the
+normalized receipt. `provider_accepted_at` means Slack accepted the upload;
+`workspace_observed=true` means the matching file message returned through the
+workspace event stream. Neither state proves phone presentation or human
+acknowledgement.
+
+## Slack Transport Readiness
+
+API:
+
+- `GET /v1/workspaces/{workspace}/slack-readiness`
+
+The response keeps three proof boundaries separate:
+
+- `api.available`: the local child API handled the request
+- `credentials`: a bounded live `auth.test` result with Slack team/user ids or
+  a sanitized error category
+- `socket_mode`: the latest SDK connection lifecycle state, freshness age,
+  session id, and bounded close/error detail
+
+Overall `ready=true` requires both valid credentials and a connected, fresh
+Socket Mode state. An active systemd unit, successful local health response,
+or old receiver event heartbeat is insufficient. The Socket Mode runner
+refreshes connection state every five seconds and records connect, close, and
+error transitions without persisting tokens or WebSocket URLs.
+
+### Scoped machine credentials
+
+The message and thread-reply HTTP routes may optionally accept a purpose-built
+machine credential. Configure `service.machine_auth.clients` with a stable
+`client_id`, an environment-variable name in `token_env`, explicit workspace
+allowlists, and explicit operation allowlists. The token itself must not appear
+in YAML.
+
+Clients send both headers:
+
+- `Authorization: Bearer <service credential>`
+- `X-Slack-Receipts-Client-ID: <configured client_id>`
+
+The credential grants access only to the configured `messages.send` and/or
+`threads.reply` operations in the configured workspaces. It does not authorize
+reactions, reads, search, exports, events, tenant administration, browser
+surfaces, or any other route. Unknown or invalid credentials return
+`MACHINE_AUTH_REQUIRED`; an unavailable environment reference returns
+`MACHINE_AUTH_UNAVAILABLE`; workspace or operation mismatch returns
+`MACHINE_AUTH_SCOPE_DENIED`. Scope validation happens before provider
+construction or outbound action persistence.
+
+Browser-session authorization remains available when frontend authentication
+is enabled. When machine authentication is enabled while browser
+authentication is disabled, these two write routes still require the machine
+credential. `/v1/service-profile` advertises support and enablement but never
+client ids, environment names, or tokens.
+
 Semantics:
 
 - callers should send an `idempotency_key` for any write they may retry
+- DM callers that used `recipients.resolve` should send the same human
+  `channel_ref` plus `options.recipient_resolution_sha256`; a changed or
+  non-ready projection is rejected before Slack client construction
 - repeated requests with the same workspace, action kind, and idempotency key return the existing action instead of sending a second Slack write
 - idempotent replay is visible in the returned payload through `idempotent_replay`
 - the result shape is the same whether the caller uses API or MCP
@@ -1534,10 +1670,25 @@ Registration/filtering semantics:
   - empty means all event types in the local listener model
 - `channel_ids` is optional
   - empty means all channels
+- `channel_refs` is optional
+  - each reference is resolved once through the normal outbound channel
+    resolver and persisted only as its concrete channel ID
+  - user references such as `@example-user` resolve to the existing or newly opened DM
+  - `auth_mode` selects the configured Slack token for reference resolution and
+    defaults to `bot`
 - both filters are conjunctive when present
   - event type must match if `event_types` is set
   - channel must match if `channel_ids` is set and the payload has a channel
-- current default `delivery_mode` is `queue`
+- `delivery_mode=queue` remains the default and requires the consumer to poll
+  pending deliveries
+- `delivery_mode=webhook` requires `target` to be an explicit loopback HTTP URL
+  with a port and path; remote URLs, credentials, and fragments are rejected
+- webhook listeners receive an immediate metadata-only
+  `slack_receipts_listener_wake_v1` POST after durable delivery creation; the
+  event payload remains available only through the authenticated delivery API
+- the unified workspace daemon retries pending webhook wakes every two seconds;
+  a successful HTTP response accepts the wake but does not acknowledge the
+  durable delivery
 
 ## Listener Deliveries
 
@@ -1585,6 +1736,9 @@ Acknowledgement semantics:
 Consumer guidance:
 
 - use `status=pending` polling for queue-like consumption
+- use `delivery_mode=webhook` when a loopback subscribed process should be
+  awakened without polling; fetch the named pending delivery through this API
+  and retain the normal acknowledgement contract
 - ack with `delivered` only after the subscribed process has accepted the delivery
 - ack with `failed` plus `error` when the consumer handled the delivery attempt but could not complete downstream work
 - treat `payload_json` as the canonical event payload body for the delivery row

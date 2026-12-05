@@ -81,7 +81,10 @@ def _file_info_failure_reason(api: SlackApiClient | None, file_id: str) -> str |
 
 
 def _refine_download_failure_reason(api: SlackApiClient | None, file_id: str, reason: str) -> str:
-    if reason not in {"html_interstitial", "rate_limited", "not_found", "download_error"}:
+    # A private-file download can return 403 after the Slack object has been
+    # removed. Ask files.info before treating that status as repairable access
+    # debt so tombstones remain visible without keeping live health actionable.
+    if reason not in {"forbidden", "html_interstitial", "rate_limited", "not_found", "download_error"}:
         return reason
     return _file_info_failure_reason(api, file_id) or reason
 
@@ -511,7 +514,7 @@ def reconcile_file_downloads(
             failed += 1
             reason = classify_reconcile_failure(file_obj, checksum_or_error)
             file_id = str(file_obj.get("id") or row["file_id"])
-            if reason in {"html_interstitial", "rate_limited", "not_found", "download_error"} and api_for_failures is None:
+            if reason in {"forbidden", "html_interstitial", "rate_limited", "not_found", "download_error"} and api_for_failures is None:
                 api_for_failures = SlackApiClient(token)
             reason = _refine_download_failure_reason(api_for_failures, file_id, reason)
             failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
@@ -660,7 +663,7 @@ def materialize_file_downloads(
 
         failed += 1
         reason = classify_download_error(str(checksum_or_error or ""))
-        if reason in {"html_interstitial", "rate_limited", "not_found", "download_error"} and api_for_failures is None:
+        if reason in {"forbidden", "html_interstitial", "rate_limited", "not_found", "download_error"} and api_for_failures is None:
             api_for_failures = SlackApiClient(token)
         reason = _refine_download_failure_reason(api_for_failures, file_id, reason)
         results.append({"file_id": file_id, "status": "failed", "reason": reason, "error": str(checksum_or_error or "")})

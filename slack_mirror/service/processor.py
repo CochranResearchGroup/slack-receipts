@@ -67,6 +67,78 @@ def _record_child_event(
     )
 
 
+def _confirm_outbound_files_from_message(
+    conn,
+    workspace_id: int,
+    payload: dict[str, Any],
+    event: dict[str, Any],
+) -> None:
+    channel_id = str(event.get("channel") or "").strip()
+    message_ts = str(event.get("ts") or "").strip()
+    event_id = _raw_event_id(payload, f"message|{channel_id}|{message_ts}")
+    observed_at = _event_time_to_iso(payload.get("event_time") or event.get("event_ts"))
+    workspace_row = conn.execute("SELECT name FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+    workspace = str(workspace_row["name"] or "") if workspace_row else ""
+    for file_obj in event.get("files") or []:
+        if not isinstance(file_obj, dict):
+            continue
+        file_id = str(file_obj.get("id") or "").strip()
+        if not file_id or not channel_id:
+            continue
+        action = conn.execute(
+            """
+            SELECT id, options_json, workspace_observed_at
+            FROM outbound_actions
+            WHERE workspace_id = ? AND kind = 'file' AND channel_id = ?
+              AND provider_file_id = ? AND status = 'sent'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (workspace_id, channel_id, file_id),
+        ).fetchone()
+        if not action or action["workspace_observed_at"]:
+            continue
+        with conn:
+            update = conn.execute(
+                """
+                UPDATE outbound_actions
+                SET workspace_observed_at = COALESCE(?, CURRENT_TIMESTAMP),
+                    observed_event_id = ?, observed_message_ts = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND workspace_id = ? AND workspace_observed_at IS NULL
+                """,
+                (observed_at, event_id, message_ts or None, int(action["id"]), workspace_id),
+            )
+        if int(update.rowcount or 0) == 0:
+            continue
+        options = json.loads(action["options_json"] or "{}")
+        append_child_event(
+            conn,
+            workspace_id=workspace_id,
+            event_id=f"slack.outbound.file.workspace_observed|{int(action['id'])}",
+            event_type="slack.outbound.file.workspace_observed",
+            subject_kind="slack-outbound-action",
+            subject_id=f"outbound|{workspace}|{int(action['id'])}",
+            channel_id=channel_id,
+            occurred_at=observed_at,
+            source_refs={
+                "workspace": workspace,
+                "action_id": int(action["id"]),
+                "channel_id": channel_id,
+                "file_id": file_id,
+                "raw_event_id": event_id,
+                "ts": message_ts or None,
+            },
+            payload={
+                "actionId": int(action["id"]),
+                "status": "workspace_observed",
+                "fileId": file_id,
+                "contentSha256": options.get("content_sha256"),
+                "messageTs": message_ts or None,
+            },
+        )
+
+
 def _apply_event(conn, workspace_id: int, payload: dict[str, Any]) -> str:
     ev = payload.get("event") or {}
     ev_type = ev.get("type")
@@ -126,6 +198,7 @@ def _apply_event(conn, workspace_id: int, payload: dict[str, Any]) -> str:
                 return "ignored:message_deleted_missing_ts"
 
             upsert_message(conn, workspace_id, channel_id, ev)
+            _confirm_outbound_files_from_message(conn, workspace_id, payload, ev)
             ts = str(ev.get("ts") or "")
             is_reply = bool(ev.get("thread_ts")) and str(ev.get("thread_ts")) != ts
             _record_child_event(

@@ -21,9 +21,18 @@ from slack_mirror.core import db as core_db
 from slack_mirror.core.config import load_config
 from slack_mirror.exports import build_export_manifest, list_export_manifests, resolve_export_base_urls, resolve_export_root, safe_export_path
 from slack_mirror.service.frontend_auth import FrontendAuthConfig, FrontendAuthSession
+from slack_mirror.service.machine_auth import (
+    MachineAuthError,
+    authenticate_machine_request,
+    machine_auth_config,
+    machine_auth_profile,
+)
 from slack_mirror.service.runtime_report import runtime_report_dir_for_config, _safe_runtime_report_name
 from slack_mirror.service.errors import map_service_error
 from slack_mirror.service.app import child_event_descriptors, get_app_service
+
+
+_MAX_FILE_UPLOAD_REQUEST_BYTES = 12 * 1024 * 1024
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
@@ -553,10 +562,14 @@ def _requires_same_origin_write(path: str) -> bool:
         return True
     if re.fullmatch(r"/v1/tenants/[^/]+/(live|backfill|process-content|process-embeddings|retire)", path):
         return True
+    if re.fullmatch(r"/v1/workspaces/[^/]+/files", path):
+        return True
     return False
 
 
-def _service_profile_payload() -> dict[str, Any]:
+def _service_profile_payload(
+    *, machine_credentials: dict[str, object] | None = None
+) -> dict[str, Any]:
     return {
         "schemaVersion": 1,
         "service": "slack",
@@ -588,6 +601,8 @@ def _service_profile_payload() -> dict[str, Any]:
             "logoutUrl": "/auth/logout",
             "unauthenticatedCode": "AUTH_REQUIRED",
             "sameOriginProxyExpected": True,
+            "machineCredentials": machine_credentials
+            or machine_auth_profile(machine_auth_config({})),
         },
         "providers": [
             {"id": "slack", "label": "Slack", "icon": "slack"},
@@ -609,6 +624,11 @@ def _service_profile_payload() -> dict[str, Any]:
             "eventStatus": True,
             "eventFollow": True,
             "managementActions": True,
+            "recipientReadiness": True,
+            "fileSend": True,
+            "fileDeliveryReceipts": True,
+            "slackReadiness": True,
+            "listenerChannelRefs": True,
         },
         "routes": {
             "health": "/v1/health",
@@ -624,6 +644,10 @@ def _service_profile_payload() -> dict[str, Any]:
             "permalinkResolve": "/v1/permalink/resolve?url={url}",
             "threadGet": "/v1/workspaces/{workspace}/threads/{channel_id}/{thread_ts}?selected_ts={selectedTs}&hydrate_files={hydrateFiles}&hydrate_limit={hydrateLimit}&process_ocr={processOcr}&process_ocr_limit={processOcrLimit}&include_derived_text={includeDerivedText}&include_ocr={includeOcr}",
             "reactions": "/v1/workspaces/{workspace}/reactions",
+            "fileSendTemplate": "/v1/workspaces/{workspace}/files",
+            "outboundActionReceiptTemplate": "/v1/workspaces/{workspace}/outbound-actions/{actionId}",
+            "slackReadinessTemplate": "/v1/workspaces/{workspace}/slack-readiness",
+            "recipientReadinessTemplate": "/v1/workspaces/{workspace}/recipients/resolve?recipient_ref={recipientRef}&auth_mode={authMode}",
         },
         "queryOperators": [
             {"name": "before", "support": "supported"},
@@ -886,6 +910,11 @@ def _service_profile_payload() -> dict[str, Any]:
                     "methods": ["GET"],
                     "routeTemplate": "/v1/search",
                     "reason": "Search exposes corpus data outside a selected report bundle.",
+                },
+                {
+                    "methods": ["GET"],
+                    "routeTemplate": "/v1/workspaces/{workspace}/recipients/resolve",
+                    "reason": "Recipient readiness exposes child-owned identity and credential-presence state.",
                 },
             ],
             "signatureModes": {
@@ -2419,6 +2448,7 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
     service = get_app_service(config_path)
     config = load_config(config_path)
     auth_config = service.frontend_auth_config()
+    configured_machine_auth = machine_auth_config(config.data)
     export_root = resolve_export_root(config)
     export_base_urls = resolve_export_base_urls(config)
     runtime_report_dir = runtime_report_dir_for_config(config_path)
@@ -2452,6 +2482,17 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
             cookie_value = _parse_cookie_value(self, auth_config.cookie_name)
             conn = service.connect()
             return service.frontend_auth_session(conn, session_token=cookie_value)
+
+        def _machine_auth_scope(self, path: str) -> tuple[str, str] | None:
+            if self.command.upper() != "POST":
+                return None
+            message_match = re.fullmatch(r"/v1/workspaces/([^/]+)/messages", path)
+            if message_match:
+                return unquote(message_match.group(1)), "messages.send"
+            reply_match = re.fullmatch(r"/v1/workspaces/([^/]+)/threads/[^/]+/replies", path)
+            if reply_match:
+                return unquote(reply_match.group(1)), "threads.reply"
+            return None
 
         def _is_protected_frontend_path(self, path: str) -> bool:
             if not auth_config.enabled:
@@ -2489,6 +2530,27 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
             return any(path == prefix or path.startswith(f"{prefix}/") for prefix in protected_prefixes)
 
         def _enforce_frontend_auth(self, path: str) -> FrontendAuthSession | None:
+            machine_scope = self._machine_auth_scope(path)
+            if machine_scope is not None and configured_machine_auth.enabled:
+                authorization = str(self.headers.get("authorization") or "")
+                client_id = str(self.headers.get("x-slack-receipts-client-id") or "")
+                if authorization or client_id or not auth_config.enabled:
+                    try:
+                        principal = authenticate_machine_request(
+                            configured_machine_auth,
+                            authorization=authorization,
+                            client_id=client_id,
+                            workspace=machine_scope[0],
+                            operation=machine_scope[1],
+                        )
+                    except MachineAuthError as exc:
+                        _error_response(self, exc.status, exc.code, str(exc))
+                        return None
+                    return FrontendAuthSession(
+                        authenticated=True,
+                        username=principal.client_id,
+                        auth_source="machine_credential",
+                    )
             if not self._is_protected_frontend_path(path):
                 return FrontendAuthSession(authenticated=False, auth_source="unprotected")
             if self.command.upper() == "GET" and _receipts_guest_grant_header(self, "x-receipts-request-mode"):
@@ -2570,7 +2632,16 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
                 return
 
             if path == "/v1/service-profile":
-                _json_response(self, 200, {"ok": True, "profile": _service_profile_payload()})
+                _json_response(
+                    self,
+                    200,
+                    {
+                        "ok": True,
+                        "profile": _service_profile_payload(
+                            machine_credentials=machine_auth_profile(configured_machine_auth)
+                        ),
+                    },
+                )
                 return
 
             if path == "/v1/context-window":
@@ -3032,6 +3103,38 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
                 _json_response(self, 200, {"ok": True, "workspaces": service.list_workspaces(conn)})
                 return
 
+            m = re.fullmatch(r"/v1/workspaces/([^/]+)/recipients/resolve", path)
+            if m:
+                conn = service.connect()
+                workspace = unquote(m.group(1))
+                recipient_ref = str(query.get("recipient_ref", [""])[0] or "").strip()
+                auth_mode = str(query.get("auth_mode", ["bot"])[0] or "bot").strip()
+                try:
+                    payload = service.resolve_recipient_readiness(
+                        conn,
+                        workspace=workspace,
+                        recipient_ref=recipient_ref,
+                        auth_mode=auth_mode,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _service_error_response(
+                        self,
+                        exc,
+                        path=path,
+                        workspace=workspace,
+                        operation="recipients.resolve",
+                    )
+                    return
+                _json_response(self, 200, {"ok": True, "recipient": payload})
+                return
+
+            m = re.fullmatch(r"/v1/workspaces/([^/]+)/slack-readiness", path)
+            if m:
+                workspace = unquote(m.group(1))
+                payload = service.slack_readiness(workspace=workspace)
+                _json_response(self, 200 if payload["ready"] else 503, {"ok": payload["ready"], "readiness": payload})
+                return
+
             m = re.fullmatch(r"/v1/workspaces/([^/]+)/channels", path)
             if m:
                 conn = service.connect()
@@ -3071,6 +3174,31 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
                     _error_response(self, 404, "NOT_FOUND", f"Message not found: {workspace}/{channel_id}/{ts}")
                     return
                 _json_response(self, 200, {"ok": True, "message": payload})
+                return
+
+            m = re.fullmatch(r"/v1/workspaces/([^/]+)/outbound-actions/(\d+)", path)
+            if m:
+                conn = service.connect()
+                workspace = unquote(m.group(1))
+                try:
+                    payload = service.get_outbound_action_receipt(
+                        conn,
+                        workspace=workspace,
+                        action_id=int(m.group(2)),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _service_error_response(
+                        self,
+                        exc,
+                        path=path,
+                        workspace=workspace,
+                        operation="outbound_actions.receipt",
+                    )
+                    return
+                if payload is None:
+                    _error_response(self, 404, "NOT_FOUND", "Outbound file action not found")
+                    return
+                _json_response(self, 200, {"ok": True, **payload})
                 return
 
             m = re.fullmatch(r"/v1/workspaces/([^/]+)/derived-text/([^/]+)/([^/]+)", path)
@@ -3493,9 +3621,20 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
             query = self._query()
             if _reject_invalid_receipts_guest_grant(self, path=path):
                 return
-            if self._is_protected_frontend_path(path):
+            if self._is_protected_frontend_path(path) or (
+                configured_machine_auth.enabled and self._machine_auth_scope(path) is not None
+            ):
                 auth_session = self._enforce_frontend_auth(path)
                 if auth_session is None:
+                    return
+            if re.fullmatch(r"/v1/workspaces/[^/]+/files", path):
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    _error_response(self, 400, "BAD_REQUEST", "Invalid Content-Length")
+                    return
+                if content_length > _MAX_FILE_UPLOAD_REQUEST_BYTES:
+                    _error_response(self, 413, "PAYLOAD_TOO_LARGE", "Image upload request exceeds 12 MiB")
                     return
             interactive_route = re.fullmatch(r'/v1/workspaces/([^/]+)/applications/([^/]+)/interactive', path)
             if interactive_route:
@@ -4154,6 +4293,38 @@ def create_api_server(*, bind: str, port: int, config_path: str | None = None) -
                     )
                 except Exception as exc:  # noqa: BLE001
                     _service_error_response(self, exc, path=path, workspace=m.group(1), operation="messages.send")
+                    return
+                _json_response(self, 200, {"ok": True, "action": payload})
+                return
+
+            m = re.fullmatch(r"/v1/workspaces/([^/]+)/files", path)
+            if m:
+                conn = service.connect()
+                try:
+                    payload = service.send_file(
+                        conn,
+                        workspace=m.group(1),
+                        channel_ref=str(body.get("channel_ref") or body.get("channel") or ""),
+                        content_base64=str(body.get("content_base64") or ""),
+                        content_type=str(body.get("content_type") or ""),
+                        file_name=str(body.get("file_name") or ""),
+                        initial_comment=str(body.get("initial_comment") or ""),
+                        options={
+                            k: v
+                            for k, v in body.items()
+                            if k
+                            not in {
+                                "channel_ref",
+                                "channel",
+                                "content_base64",
+                                "content_type",
+                                "file_name",
+                                "initial_comment",
+                            }
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _service_error_response(self, exc, path=path, workspace=m.group(1), operation="files.send")
                     return
                 _json_response(self, 200, {"ok": True, "action": payload})
                 return

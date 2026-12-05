@@ -17,6 +17,15 @@ service:
     session_idle_timeout_seconds: ${SLACK_MIRROR_AUTH_SESSION_IDLE_TIMEOUT_SECONDS:-43200}
     login_attempt_window_seconds: ${SLACK_MIRROR_AUTH_LOGIN_WINDOW_SECONDS:-900}
     login_attempt_max_failures: ${SLACK_MIRROR_AUTH_LOGIN_MAX_FAILURES:-5}
+  # Optional machine-to-machine access for the existing message/reply routes.
+  # Tokens remain in the environment; YAML stores only their variable names.
+  machine_auth:
+    enabled: ${SLACK_RECEIPTS_MACHINE_AUTH_ENABLED:-false}
+    clients:
+      - client_id: example-client
+        token_env: SLACK_RECEIPTS_EXAMPLE_CLIENT_TOKEN
+        workspaces: [default]
+        operations: [messages.send, threads.reply]
 
 exports:
   root_dir: ${SLACK_RECEIPTS_EXPORT_ROOT:-~/.local/share/slack-receipts/exports}

@@ -85,6 +85,7 @@ class UserEnvPaths:
     bin_dir: Path
     config_path: Path
     env_path: Path
+    cli_wrapper_path: Path
     wrapper_path: Path
     api_wrapper_path: Path
     inference_wrapper_path: Path
@@ -153,6 +154,7 @@ class LiveValidationReport:
 
 @dataclass(frozen=True)
 class UserEnvStatusReport:
+    cli_wrapper_present: bool
     wrapper_present: bool
     api_wrapper_present: bool
     mcp_wrapper_present: bool
@@ -247,6 +249,7 @@ def default_user_env_paths(
         bin_dir=bin_dir,
         config_path=config_dir / "config.yaml",
         env_path=config_dir / "env.sh",
+        cli_wrapper_path=bin_dir / "slack-receipts",
         wrapper_path=bin_dir / "slack-receipts-user",
         api_wrapper_path=bin_dir / "slack-receipts-api",
         inference_wrapper_path=bin_dir / "slack-receipts-inference",
@@ -490,7 +493,7 @@ def _write_env_file(paths: UserEnvPaths) -> None:
 
 
 def _ignore_repo_snapshot(_dir: str, names: list[str]) -> set[str]:
-    ignored = {".git", ".venv", ".pytest_cache", "__pycache__", "cache", "node_modules"}
+    ignored = {".codegraph", ".git", ".venv", ".pytest_cache", "__pycache__", "cache", "node_modules"}
     ignored.update(name for name in names if name.startswith("localhost+") and name.endswith(".pem"))
     return ignored.intersection(names)
 
@@ -742,6 +745,7 @@ def _write_mcp_wrapper(paths: UserEnvPaths, *, target_path: Path) -> None:
 
 
 def _write_wrappers(paths: UserEnvPaths) -> None:
+    _write_wrapper(paths, args=[], target_path=paths.cli_wrapper_path)
     _write_wrapper(paths, args=[], target_path=paths.wrapper_path)
     _write_wrapper(paths, args=["api", "serve"], target_path=paths.api_wrapper_path)
     _write_wrapper(paths, args=["search", "inference-serve"], target_path=paths.inference_wrapper_path)
@@ -1544,6 +1548,7 @@ def _build_status_report(
                 single_client_probe=mcp_probe,
             )
     return UserEnvStatusReport(
+        cli_wrapper_present=target.cli_wrapper_path.exists(),
         wrapper_present=target.wrapper_path.exists(),
         api_wrapper_present=target.api_wrapper_path.exists(),
         mcp_wrapper_present=target.mcp_wrapper_path.exists(),
@@ -1570,6 +1575,7 @@ def _build_status_report(
 
 def _status_report_payload(report: UserEnvStatusReport) -> dict[str, Any]:
     return {
+        "cli_wrapper_present": report.cli_wrapper_present,
         "wrapper_present": report.wrapper_present,
         "api_wrapper_present": report.api_wrapper_present,
         "mcp_wrapper_present": report.mcp_wrapper_present,
@@ -1605,6 +1611,12 @@ def _managed_runtime_issues(status_report: UserEnvStatusReport) -> list[LiveVali
             "USER_WRAPPER_MISSING",
             "slack-mirror-user wrapper missing",
             "rerun `slack-mirror user-env update` to restore the managed CLI wrapper",
+        )
+    if not status_report.cli_wrapper_present:
+        fail(
+            "RECEIPTS_CLI_WRAPPER_MISSING",
+            "slack-receipts command wrapper missing",
+            "rerun `slack-receipts-user user-env update` to restore the managed Slack Receipts command wrapper",
         )
     if not status_report.receipts_wrapper_present:
         fail(
@@ -2112,7 +2124,8 @@ def install_user_env(
         return validation_rc
     _log(out, "install complete")
     out("")
-    out(f"CLI wrapper: {target.wrapper_path}")
+    out(f"Command:     {target.cli_wrapper_path}")
+    out(f"User wrapper: {target.wrapper_path}")
     out(f"Receipts CLI: {target.receipts_wrapper_path}")
     out(f"API wrapper:  {target.api_wrapper_path}")
     out(f"Inf wrapper:  {target.inference_wrapper_path}")
@@ -2244,6 +2257,7 @@ def uninstall_user_env(
 
     _log(out, "removing wrapper + app + venv")
     for wrapper in (
+        target.cli_wrapper_path,
         target.wrapper_path,
         target.receipts_wrapper_path,
         target.api_wrapper_path,
@@ -2294,6 +2308,8 @@ def status_user_env(
         out(json.dumps(_status_report_payload(report), indent=2, sort_keys=True))
         return 0
     db_path = target.state_dir / "slack_mirror.db"
+    out(f"CLI:      {target.cli_wrapper_path}")
+    out("  status: present" if target.cli_wrapper_path.exists() else "  status: missing")
     out(f"Wrapper:  {target.wrapper_path}")
     out("  status: present" if target.wrapper_path.exists() else "  status: missing")
     out(f"Receipts: {target.receipts_wrapper_path}")
@@ -2434,6 +2450,7 @@ def check_live_user_env(
         return report.exit_code
 
     out("Managed Runtime:")
+    out(f"  cli wrapper: {'present' if report.status_report.cli_wrapper_present else 'missing'}")
     out(f"  wrapper: {'present' if report.status_report.wrapper_present else 'missing'}")
     out(f"  api wrapper: {'present' if report.status_report.api_wrapper_present else 'missing'}")
     out(f"  inference wrapper: {'present' if report.status_report.inference_wrapper_present else 'missing'}")
@@ -2460,6 +2477,7 @@ def check_live_user_env(
     validate_live_user_env(paths=target, runner=runner, out=out, require_live_units=True, json_output=False)
 
     wrapper_failures = [item for item in report.failures if item.code in {
+        "RECEIPTS_CLI_WRAPPER_MISSING",
         "USER_WRAPPER_MISSING",
         "API_WRAPPER_MISSING",
         "INFERENCE_WRAPPER_MISSING",

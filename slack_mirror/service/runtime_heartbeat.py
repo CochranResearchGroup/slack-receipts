@@ -29,6 +29,10 @@ def heartbeat_path_for_config(config_path: str | None, *, workspace: str, kind: 
     return heartbeat_dir_for_config(config_path) / f"{kind}-{workspace}.json"
 
 
+def socket_mode_state_path_for_config(config_path: str | None, *, workspace: str) -> Path:
+    return heartbeat_dir_for_config(config_path) / f"socket-mode-{workspace}.json"
+
+
 def reconcile_state_path_for_config(config_path: str | None, *, workspace: str, auth_mode: str) -> Path:
     return reconcile_state_dir_for_config(config_path) / f"reconcile-files-{workspace}-{auth_mode}.json"
 
@@ -55,6 +59,46 @@ def write_heartbeat(
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+def write_socket_mode_state(
+    config_path: str | None,
+    *,
+    workspace: str,
+    status: str,
+    connected: bool,
+    session_id: str | None = None,
+    error: str | None = None,
+    now: float | None = None,
+) -> Path:
+    path = socket_mode_state_path_for_config(config_path, workspace=workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    timestamp = time.time() if now is None else float(now)
+    payload: dict[str, Any] = {
+        "workspace": workspace,
+        "kind": "socket_mode",
+        "status": str(status or "unknown"),
+        "connected": bool(connected),
+        "ts": timestamp,
+        "iso_utc": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+        "session_id": str(session_id or "") or None,
+        "error": str(error or "")[:240] or None,
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def load_socket_mode_state(config_path: str | None, *, workspace: str) -> dict[str, Any] | None:
+    path = socket_mode_state_path_for_config(config_path, workspace=workspace)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def load_reconcile_state(

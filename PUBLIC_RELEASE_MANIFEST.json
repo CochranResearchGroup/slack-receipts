@@ -14,10 +14,11 @@
     "release check with --require-release-version",
     "scanner-backed candidate audit"
   ],
-  "generated_at": "2026-05-30T23:07:39Z",
+  "generated_at": "2026-12-05T17:29:07Z",
   "included_top_level": [
     ".gitignore",
     "LICENSE",
+    "PUBLIC_RELEASE_MANIFEST.json",
     "README.md",
     "RELEASE_NOTES.md",
     "config.example.yaml",
@@ -28,6 +29,7 @@
     "scripts",
     "slack_export.py",
     "slack_mirror",
+    "tests",
     "uv.lock"
   ],
   "omitted_private_surfaces": [
@@ -45,11 +47,16 @@
     "scanner reports"
   ],
   "product": "Slack Receipts",
+  "public_adjustments": [
+    "Preserve public migration filenames, Socket Mode manifest settings and public documentation.",
+    "Include reviewed synthetic interactive action tests."
+  ],
+  "public_base": "217ca8816bdaa03946bf37011dca0583618b221a",
   "schema": "slack-receipts.public-release-manifest.v1",
   "source": {
-    "commit": "c3bce6d1063bcb5de03ac5e2e3b62f45228a5d60",
-    "dirty": true,
+    "commit": "8c8a3542d9d8a22010dafba10de48021271076c7",
+    "dirty": false,
     "repository": "private development repository"
   },
-  "version": "0.3.0"
+  "version": "0.4.0"
 }

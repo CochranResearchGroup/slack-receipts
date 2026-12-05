@@ -17,7 +17,6 @@ from slack_mirror.core.db import (
     apply_migrations,
     connect,
     get_workspace_by_name,
-    insert_event,
     list_workspaces,
     upsert_workspace,
 )
@@ -458,20 +457,14 @@ def cmd_mirror_oauth_callback(args: argparse.Namespace) -> int:
 
 
 def cmd_serve_webhooks(args: argparse.Namespace) -> int:
+    from slack_mirror.service.app import get_app_service
     from slack_mirror.service.server import run_webhook_server
 
-    db_path = _db_path_from_config(args.config)
-    conn = connect(db_path)
-    apply_migrations(conn, str(Path(__file__).resolve().parents[1] / "core" / "migrations"))
+    service = get_app_service(args.config)
+    conn = service.connect()
 
     ws_cfg = _workspace_config_by_name(args.config, args.workspace)
-    workspace_id = upsert_workspace(
-        conn,
-        name=ws_cfg.get("name"),
-        team_id=ws_cfg.get("team_id"),
-        domain=ws_cfg.get("domain"),
-        config=ws_cfg,
-    )
+    service.workspace_id(conn, args.workspace)
 
     signing_secret = ws_cfg.get("signing_secret")
     if not signing_secret:
@@ -484,28 +477,30 @@ def cmd_serve_webhooks(args: argparse.Namespace) -> int:
         event_id = payload.get("event_id") or f"evt_{payload.get('event_time','0')}"
         event_ts = str(payload.get("event_time") or "")
         event_type = (payload.get("event") or {}).get("type") or payload.get("type")
-        insert_event(conn, workspace_id, event_id, event_ts, event_type, payload, status="pending")
+        service.ingest_event(
+            conn,
+            workspace=args.workspace,
+            event_id=event_id,
+            event_ts=event_ts,
+            event_type=event_type,
+            payload=payload,
+        )
 
     run_webhook_server(bind=bind, port=port, signing_secret=signing_secret, on_event=on_event)
     return 0
 
 
 def cmd_serve_socket_mode(args: argparse.Namespace) -> int:
-    from slack_mirror.service.runtime_heartbeat import write_heartbeat
+    from slack_mirror.service.app import get_app_service
+    from slack_mirror.service.runtime_heartbeat import write_heartbeat, write_socket_mode_state
     from slack_mirror.service.server import run_socket_mode
 
-    db_path = _db_path_from_config(args.config)
-    conn = connect(db_path, check_same_thread=False)
-    apply_migrations(conn, str(Path(__file__).resolve().parents[1] / "core" / "migrations"))
+    service = get_app_service(args.config)
+    conn = connect(service.db_path, check_same_thread=False)
+    apply_migrations(conn, service.migrations_dir)
 
     ws_cfg = _workspace_config_by_name(args.config, args.workspace)
-    workspace_id = upsert_workspace(
-        conn,
-        name=ws_cfg.get("name"),
-        team_id=ws_cfg.get("team_id"),
-        domain=ws_cfg.get("domain"),
-        config=ws_cfg,
-    )
+    service.workspace_id(conn, args.workspace)
 
     app_token = ws_cfg.get("app_token")
     if not app_token:
@@ -519,12 +514,29 @@ def cmd_serve_socket_mode(args: argparse.Namespace) -> int:
         event_id = payload.get("event_id") or f"evt_{payload.get('event_time','0')}"
         event_ts = str(payload.get("event_time") or "")
         event_type = (payload.get("event") or {}).get("type") or payload.get("type")
-        insert_event(conn, workspace_id, event_id, event_ts, event_type, payload, status="pending")
+        service.ingest_event(
+            conn,
+            workspace=args.workspace,
+            event_id=event_id,
+            event_ts=event_ts,
+            event_type=event_type,
+            payload=payload,
+        )
         write_heartbeat(
             args.config,
             workspace=args.workspace,
             kind="receiver",
             extra={"event_type": event_type or "unknown", "event_id": event_id},
+        )
+
+    def on_state(state: dict):
+        write_socket_mode_state(
+            args.config,
+            workspace=args.workspace,
+            status=str(state.get("status") or "unknown"),
+            connected=bool(state.get("connected")),
+            session_id=state.get("session_id"),
+            error=state.get("error"),
         )
 
     def on_interactive(envelope_id, payload):
@@ -535,11 +547,31 @@ def cmd_serve_socket_mode(args: argparse.Namespace) -> int:
             return
         connection = service.connect()
         try:
-            InteractiveActions(service).capture(connection, args.workspace, envelope_id, payload)
+            return InteractiveActions(service).capture(connection, args.workspace, envelope_id, payload)
         finally:
             connection.close()
 
-    run_socket_mode(app_token=app_token, bot_token=bot_token, on_event=on_event, on_interactive=on_interactive)
+    def after_interactive(payload):
+        from slack_mirror.service.app import get_app_service
+        from slack_mirror.service.interactive import InteractiveActions
+        service = get_app_service(args.config)
+        connection = service.connect()
+        try:
+            InteractiveActions(service).confirm_interaction(connection, args.workspace, payload)
+        finally:
+            connection.close()
+
+    if ws_cfg.get('interactive', {}).get('enabled') is True:
+        from slack_mirror.service.app import get_app_service
+        from slack_mirror.service.interactive import InteractiveActions
+        service = get_app_service(args.config)
+        connection = service.connect()
+        try:
+            InteractiveActions(service).confirm_pending(connection, args.workspace)
+        finally:
+            connection.close()
+
+    run_socket_mode(app_token=app_token, bot_token=bot_token, on_event=on_event, on_interactive=on_interactive, after_interactive=after_interactive, on_state=on_state)
     return 0
 
 
@@ -907,6 +939,7 @@ def cmd_mirror_status(args: argparse.Namespace) -> int:
 
 def cmd_mirror_daemon(args: argparse.Namespace) -> int:
     from slack_mirror.search.embeddings import build_embedding_provider
+    from slack_mirror.service.listener_webhooks import dispatch_listener_webhooks
     from slack_mirror.service.processor import process_pending_events
     from slack_mirror.service.runtime_heartbeat import write_heartbeat, write_reconcile_state
     from slack_mirror.sync.backfill import backfill_messages, reconcile_file_downloads
@@ -947,6 +980,11 @@ def cmd_mirror_daemon(args: argparse.Namespace) -> int:
         for ws_name in names:
             state = ws_state[ws_name]
             event_result = process_pending_events(conn, int(state["id"]), limit=args.event_limit)
+            webhook_result = dispatch_listener_webhooks(
+                conn,
+                workspace_id=int(state["id"]),
+                limit=25,
+            )
             process_embedding_jobs(
                 conn,
                 workspace_id=int(state["id"]),
@@ -962,6 +1000,8 @@ def cmd_mirror_daemon(args: argparse.Namespace) -> int:
                     "cycle": cycle,
                     "processed_events": int(event_result.get("processed", 0)),
                     "errored_events": int(event_result.get("errored", 0)),
+                    "accepted_listener_webhooks": int(webhook_result.get("accepted", 0)),
+                    "errored_listener_webhooks": int(webhook_result.get("errored", 0)),
                 },
             )
 
@@ -2772,10 +2812,11 @@ _slack_mirror_complete() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
   }
 
-  local top="mirror workspaces tenants channels search docs completion api mcp release user-env version"
+  local top="mirror workspaces tenants channels search docs completion api mcp release install-wizard user-env version"
   local api_sub="serve"
   local mcp_sub="serve"
   local release_sub="check summary"
+  local install_wizard_sub="status start resume doctor run-stage"
   local user_env_sub="install update rollback uninstall status validate-live check-live recover-live snapshot-report provision-frontend-user"
   local tenants_sub="status onboard credentials activate live backfill retire"
   local mirror_sub="init backfill reconcile-files embeddings-backfill derived-text-embeddings-backfill benchmark-embeddings-backfill process-embedding-jobs process-derived-text-jobs drain-derived-text-jobs rollout-plan oauth-callback serve-webhooks serve-socket-mode process-events sync status daemon"
@@ -2904,6 +2945,17 @@ except Exception:
         COMPREPLY=( $(compgen -W "--json --require-clean --require-release-version --require-managed-runtime" -- "$cur") )
       fi
       ;;
+    install-wizard)
+      if [[ ${#COMP_WORDS[@]} -le 3 ]]; then
+        COMPREPLY=( $(compgen -W "$install_wizard_sub" -- "$cur") )
+        return 0
+      fi
+      if [[ "${COMP_WORDS[2]}" == "run-stage" ]]; then
+        COMPREPLY=( $(compgen -W "managed_install workspace_scaffold slack_app_manifest activation live_units final_smoke --workspace --domain --display-name --skip-live-units --skip-browser-user --dry-run --extra --json" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "--workspace --domain --display-name --skip-live-units --skip-browser-user --dry-run --non-interactive --json" -- "$cur") )
+      fi
+      ;;
     user-env)
       if [[ ${#COMP_WORDS[@]} -le 3 ]]; then
         COMPREPLY=( $(compgen -W "$user_env_sub" -- "$cur") )
@@ -2946,11 +2998,12 @@ except Exception:
 }
 
 _slack_mirror() {
-  local -a top mirror_sub ws_sub tenants_sub api_sub mcp_sub release_sub user_env_sub
-  top=(mirror workspaces tenants channels search docs completion api mcp release user-env version)
+  local -a top mirror_sub ws_sub tenants_sub api_sub mcp_sub release_sub install_wizard_sub user_env_sub
+  top=(mirror workspaces tenants channels search docs completion api mcp release install-wizard user-env version)
   api_sub=(serve)
   mcp_sub=(serve)
   release_sub=(check summary)
+  install_wizard_sub=(status start resume doctor run-stage)
   user_env_sub=(install update rollback uninstall status validate-live check-live recover-live snapshot-report provision-frontend-user)
   mirror_sub=(init backfill reconcile-files embeddings-backfill derived-text-embeddings-backfill benchmark-embeddings-backfill process-embedding-jobs process-derived-text-jobs drain-derived-text-jobs rollout-plan oauth-callback serve-webhooks serve-socket-mode process-events sync status daemon)
   ws_sub=(list sync-config verify)
@@ -3100,6 +3153,34 @@ _slack_mirror() {
         _arguments '--json[json output]' '--require-clean[fail when git worktree is dirty]' '--require-release-version[fail when version is still a development version]' '--require-managed-runtime[fail unless the managed user runtime passes user-env check-live]'
       fi
       ;;
+    install-wizard)
+      if (( CURRENT == 3 )); then
+        _describe 'install-wizard command' install_wizard_sub
+        return
+      fi
+      if [[ $words[3] == run-stage ]]; then
+        _arguments \
+          '1:stage:(managed_install workspace_scaffold slack_app_manifest activation live_units final_smoke)' \
+          '--workspace[local tenant/workspace name]:workspace:' \
+          '--domain[Slack workspace subdomain or URL]:domain:' \
+          '--display-name[human-facing workspace name]:display name:' \
+          '--skip-live-units[defer live systemd units]' \
+          '--skip-browser-user[defer browser user bootstrap]' \
+          '--dry-run[show or validate without writing]' \
+          '--extra[optional package extra for managed install]:extra:' \
+          '--json[json output]'
+      else
+        _arguments \
+          '--workspace[local tenant/workspace name]:workspace:' \
+          '--domain[Slack workspace subdomain or URL]:domain:' \
+          '--display-name[human-facing workspace name]:display name:' \
+          '--skip-live-units[defer live systemd units]' \
+          '--skip-browser-user[defer browser user bootstrap]' \
+          '--dry-run[show planned sequence without writing]' \
+          '--non-interactive[do not prompt or run interactive stages]' \
+          '--json[json output]'
+      fi
+      ;;
     user-env)
       if (( CURRENT == 3 )); then
         _describe 'user-env command' user_env_sub
@@ -3237,6 +3318,96 @@ def cmd_user_env_install_receipts_credential_aliases(args: argparse.Namespace) -
         dotenv_path=Path(args.dotenv) if args.dotenv else None,
         dry_run=bool(args.dry_run),
     )
+
+
+def _install_wizard_report_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "workspace": str(getattr(args, "workspace", None) or "default"),
+        "domain": getattr(args, "domain", None),
+        "display_name": getattr(args, "display_name", None),
+        "skip_live_units": bool(getattr(args, "skip_live_units", False)),
+        "skip_browser_user": bool(getattr(args, "skip_browser_user", False)),
+        "config_path": getattr(args, "config", None),
+    }
+
+
+def _print_install_wizard_report(report: Any, *, json_output: bool) -> None:
+    payload = report.to_dict()
+    if json_output:
+        print(json.dumps(payload, indent=2))
+        return
+    print(f"Install wizard: status={payload['status']} workspace={payload['workspace']} next={payload['next_stage'] or '-'}")
+    for stage in payload["stages"]:
+        print(f"{stage['id']}\t{stage['state']}\t{stage['summary']}")
+    if payload["next_stage"]:
+        next_stage = next(stage for stage in payload["stages"] if stage["id"] == payload["next_stage"])
+        if next_stage.get("next_action"):
+            print(f"Next action: {next_stage['next_action']}")
+
+
+def cmd_install_wizard_status(args: argparse.Namespace) -> int:
+    from slack_mirror.service.install_wizard import build_install_wizard_report
+
+    report = build_install_wizard_report(mode="status", **_install_wizard_report_args(args))
+    _print_install_wizard_report(report, json_output=bool(args.json))
+    return 0
+
+
+def cmd_install_wizard_start(args: argparse.Namespace) -> int:
+    from slack_mirror.service.install_wizard import build_install_wizard_report
+
+    report = build_install_wizard_report(mode="dry_run" if bool(args.dry_run) else "start", **_install_wizard_report_args(args))
+    _print_install_wizard_report(report, json_output=bool(args.json))
+    if bool(args.dry_run) or bool(args.non_interactive):
+        return 0
+    print("Start is checkpoint-driven in this release; run install-wizard run-stage for the next safe stage.")
+    return 0
+
+
+def cmd_install_wizard_resume(args: argparse.Namespace) -> int:
+    from slack_mirror.service.install_wizard import build_install_wizard_report
+
+    report = build_install_wizard_report(mode="resume", **_install_wizard_report_args(args))
+    _print_install_wizard_report(report, json_output=bool(args.json))
+    return 0
+
+
+def cmd_install_wizard_doctor(args: argparse.Namespace) -> int:
+    from slack_mirror.service.install_wizard import build_install_wizard_report
+
+    report = build_install_wizard_report(mode="doctor", **_install_wizard_report_args(args))
+    _print_install_wizard_report(report, json_output=bool(args.json))
+    return 0 if report.stages[0].state == "complete" else 1
+
+
+def cmd_install_wizard_run_stage(args: argparse.Namespace) -> int:
+    from slack_mirror.service.install_wizard import run_install_wizard_stage
+
+    try:
+        payload = run_install_wizard_stage(
+            stage=args.stage,
+            workspace=str(getattr(args, "workspace", None) or "default"),
+            domain=args.domain,
+            display_name=args.display_name,
+            skip_live_units=bool(args.skip_live_units),
+            dry_run=bool(args.dry_run),
+            extras=args.extra,
+            config_path=args.config,
+        )
+    except Exception as exc:  # noqa: BLE001
+        payload = {"ok": False, "stage": args.stage, "error": {"message": str(exc)}}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Install wizard stage {args.stage}: {'ok' if payload.get('ok') else 'blocked'}")
+        if payload.get("error"):
+            print(f"Error: {payload['error']}")
+    return 0 if payload.get("ok") else 1
 
 
 def cmd_tenants_status(args: argparse.Namespace) -> int:
@@ -3865,7 +4036,15 @@ def build_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
     p_repair_permalink.add_argument("--limit", type=int, default=200, help="maximum returned replies to upsert")
     p_repair_permalink.add_argument("--json", action="store_true")
     p_repair_permalink.set_defaults(func=cmd_messages_repair_permalink)
-    p_orphans = messages_sub.add_parser("orphan-files", help="diagnose files with no message_files linkage")
+    p_orphans = messages_sub.add_parser(
+        "orphan-files",
+        help="diagnose files with no message_files linkage",
+        description=(
+            "JSON output includes a `summary` block with aggregate counts for inspected\n"
+            "orphan files, including files with Slack share refs, thread-backed share refs,\n"
+            "and direct channel share refs."
+        ),
+    )
     p_orphans.add_argument("--workspace", required=True, help="workspace name")
     p_orphans.add_argument("--file-id", help="optional Slack file id")
     p_orphans.add_argument("--channel", help="optional Slack channel id")
@@ -4293,6 +4472,47 @@ def build_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
     p_release_summary.add_argument("--json", action="store_true", help="json output")
     p_release_summary.set_defaults(func=cmd_release_summary)
 
+    install_wizard = sub.add_parser("install-wizard", help="first-install wizard and resumable setup checkpoints")
+    install_wizard_sub = install_wizard.add_subparsers(dest="install_wizard_cmd")
+    install_wizard_common = argparse.ArgumentParser(add_help=False)
+    install_wizard_common.add_argument("--workspace", default="default", help="local tenant/workspace name")
+    install_wizard_common.add_argument("--domain", default=None, help="Slack workspace subdomain or https://...slack.com URL")
+    install_wizard_common.add_argument("--display-name", default=None, help="human-facing workspace name")
+    install_wizard_common.add_argument("--skip-live-units", action="store_true", help="defer live systemd unit activation")
+    install_wizard_common.add_argument("--skip-browser-user", action="store_true", help="defer browser user bootstrap")
+    install_wizard_common.add_argument("--json", action="store_true", help="json output")
+    p_wizard_status = install_wizard_sub.add_parser("status", parents=[install_wizard_common], help="show resumable install state")
+    p_wizard_status.set_defaults(func=cmd_install_wizard_status)
+    p_wizard_start = install_wizard_sub.add_parser("start", parents=[install_wizard_common], help="show or start the first-install sequence")
+    p_wizard_start.add_argument("--dry-run", action="store_true", help="show the planned sequence without writing")
+    p_wizard_start.add_argument("--non-interactive", action="store_true", help="do not prompt or run interactive stages")
+    p_wizard_start.set_defaults(func=cmd_install_wizard_start)
+    p_wizard_resume = install_wizard_sub.add_parser("resume", parents=[install_wizard_common], help="resume from the next checkpoint")
+    p_wizard_resume.set_defaults(func=cmd_install_wizard_resume)
+    p_wizard_doctor = install_wizard_sub.add_parser("doctor", parents=[install_wizard_common], help="check wizard prerequisites")
+    p_wizard_doctor.set_defaults(func=cmd_install_wizard_doctor)
+    p_wizard_run_stage = install_wizard_sub.add_parser("run-stage", parents=[install_wizard_common], help="run one explicit wizard stage")
+    p_wizard_run_stage.add_argument(
+        "stage",
+        choices=[
+            "managed_install",
+            "workspace_scaffold",
+            "slack_app_manifest",
+            "activation",
+            "live_units",
+            "final_smoke",
+        ],
+        help="stage to run",
+    )
+    p_wizard_run_stage.add_argument("--dry-run", action="store_true", help="validate or show commands without writing")
+    p_wizard_run_stage.add_argument(
+        "--extra",
+        action="append",
+        default=[],
+        help="optional package extra for managed_install; may be repeated",
+    )
+    p_wizard_run_stage.set_defaults(func=cmd_install_wizard_run_stage)
+
     tenants = sub.add_parser("tenants", help="tenant onboarding and management commands")
     tenants_sub = tenants.add_subparsers(dest="tenants_cmd")
     p_tenants_status = tenants_sub.add_parser("status", help="show redacted tenant onboarding status")
@@ -4353,7 +4573,14 @@ def build_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
 
     user_env = sub.add_parser("user-env", help="supported user-scope install/update commands")
     user_env_sub = user_env.add_subparsers(dest="user_env_cmd")
-    p_user_install = user_env_sub.add_parser("install", help="install isolated user runtime from the current repo")
+    p_user_install = user_env_sub.add_parser(
+        "install",
+        help="install isolated user runtime from the current repo",
+        description=(
+            "Install writes managed launchers for the stable `slack-receipts` command, the\n"
+            "config-pinned `slack-receipts-user` wrapper, API, inference, and MCP surfaces."
+        ),
+    )
     p_user_install.add_argument(
         "--extra",
         action="append",
@@ -4377,7 +4604,11 @@ def build_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
     p_user_uninstall = user_env_sub.add_parser("uninstall", help="remove isolated user runtime")
     p_user_uninstall.add_argument("--purge-data", action="store_true", help="also remove config, DB, and cache")
     p_user_uninstall.set_defaults(func=cmd_user_env_uninstall)
-    p_user_status = user_env_sub.add_parser("status", help="show user-scope install status")
+    p_user_status = user_env_sub.add_parser(
+        "status",
+        help="show user-scope install status",
+        description="JSON output includes `cli_wrapper_present` for `~/.local/bin/slack-receipts`.",
+    )
     p_user_status.add_argument("--json", action="store_true", help="json output")
     p_user_status.set_defaults(func=cmd_user_env_status)
     p_user_validate_live = user_env_sub.add_parser(
@@ -4389,6 +4620,11 @@ def build_parser(*, prog: str | None = None) -> argparse.ArgumentParser:
     p_user_check_live = user_env_sub.add_parser(
         "check-live",
         help="run one operator smoke check over managed runtime artifacts and live-service validation",
+        description=(
+            "The managed-runtime status payload includes `cli_wrapper_present` for the\n"
+            "stable `~/.local/bin/slack-receipts` command and `wrapper_present` for the\n"
+            "config-pinned `~/.local/bin/slack-receipts-user` wrapper."
+        ),
     )
     p_user_check_live.add_argument("--json", action="store_true", help="json output")
     p_user_check_live.set_defaults(func=cmd_user_env_check_live)

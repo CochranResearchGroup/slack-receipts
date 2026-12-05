@@ -1,6 +1,14 @@
-# Slack Receipts v0.3.0
+# Slack Receipts v0.4.0
 
-Release date: 2026-05-30
+Release date: 2026-12-05
+
+## Changes since v0.3.0
+
+- Guide first-time operators through workspace setup with the install wizard.
+- Check recipient readiness and track file delivery from provider acceptance through workspace observation.
+- Wake loopback webhook consumers when a durable listener delivery is ready.
+- Support scoped service authentication and interactive Slack messages with visible response confirmation, clickable HTTPS links and multi-choice buttons.
+- Preserve existing public databases and Socket Mode manifest settings during upgrades.
 
 ## Included
 
@@ -18,8 +26,7 @@ Release date: 2026-05-30
 - Tenant fixtures, generated exports, rendered tenant manifests, and local
   runtime state.
 - Private scanner reports and private source history.
-- Unsanitized tests. Public-safe fixtures and tests will be restored in a later
-  public update.
+- Private test fixtures. The public suite includes synthetic interactive action tests.
 
 ## Compatibility
 

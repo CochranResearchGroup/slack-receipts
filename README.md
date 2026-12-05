@@ -19,12 +19,31 @@ uv run slack-receipts --help
 For a managed local install:
 
 ```bash
+uv run slack-receipts install-wizard start --dry-run --json
+```
+
+The wizard reports the first-install sequence from managed runtime bootstrap
+through first workspace scaffold, Slack app manifest handoff, credential pause,
+activation, live units, browser user bootstrap, and final smoke. It never
+prints Slack secret values.
+
+Useful checkpoints:
+
+```bash
+uv run slack-receipts install-wizard status --json
+uv run slack-receipts install-wizard resume --workspace acme --domain acme-example
+uv run slack-receipts install-wizard run-stage workspace_scaffold --workspace acme --domain acme-example --dry-run --json
+```
+
+The lower-level managed installer is still available:
+
+```bash
 uv run slack-receipts user-env install
 ```
 
-Then edit `~/.config/slack-receipts/config.yaml`, install workspace
-credentials into the configured dotenv file, sync the config, and install live
-mode for each workspace that should run unattended.
+Then use `slack-receipts-user tenants onboard`, create the Slack app from the
+rendered manifest, install workspace credentials into the configured dotenv
+file, activate the tenant, and run `slack-receipts-user user-env check-live`.
 
 ## Configuration
 
